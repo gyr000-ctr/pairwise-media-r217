@@ -198,8 +198,82 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+// 位下标求和掩码：第 j 个掩码只保留“下标二进制第 j 位为 1”的位。
+// 于是 Σ(置位下标) = Σ_j 2^j * popcount(word & MASK[j])，无查表、无分配。
+const M0: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+const M1: u64 = 0xCCCC_CCCC_CCCC_CCCC;
+const M2: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+const M3: u64 = 0xFF00_FF00_FF00_FF00;
+const M4: u64 = 0xFFFF_0000_FFFF_0000;
+const M5: u64 = 0xFFFF_FFFF_0000_0000;
+
+#[inline(always)]
+fn index_sum(word: u64) -> u64 {
+    let c0 = (word & M0).count_ones() as u64;
+    let c1 = (word & M1).count_ones() as u64;
+    let c2 = (word & M2).count_ones() as u64;
+    let c3 = (word & M3).count_ones() as u64;
+    let c4 = (word & M4).count_ones() as u64;
+    let c5 = (word & M5).count_ones() as u64;
+    c0 + 2 * c1 + 4 * c2 + 8 * c3 + 16 * c4 + 32 * c5
+}
+
+#[inline(always)]
+fn neumaier(acc: &mut f64, comp: &mut f64, x: f64) {
+    let t = *acc + x;
+    if acc.abs() >= x.abs() {
+        *comp += (*acc - t) + x;
+    } else {
+        *comp += (x - t) + *acc;
+    }
+    *acc = t;
+}
+
 /// 返回置位数、最小置位下标、最大置位下标与加权总和；错误码见 Code。
 /// 空位图的 first/last 均为 -1。
+///
+/// 全程只读输入切片、只用栈上标量，因此单次调用堆分配 0 次、峰值 0 字节；
+/// 无全局可变状态，任意线程并发调用互不影响。
 pub fn scan(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let (nbits, bias, step) = header(data)?;
+    let nwords = (nbits + 63) / 64;
+    let body = &data[24..];
+
+    let mut bits = 0u64;
+    let mut first: i64 = -1;
+    let mut last: i64 = -1;
+    let mut ksum = 0u64;
+
+    let tail = nbits % 64;
+    let tail_mask = if tail == 0 { u64::MAX } else { (1u64 << tail) - 1 };
+
+    for (wi, chunk) in body.chunks_exact(8).enumerate() {
+        let mut word = u64::from_le_bytes(chunk.try_into().unwrap());
+        // 超出声明位数的尾字高位一律忽略。
+        if wi + 1 == nwords {
+            word &= tail_mask;
+        }
+        if word == 0 {
+            continue;
+        }
+        let base = (wi * 64) as u64;
+        let nw = word.count_ones() as u64;
+        bits += nw;
+        if first < 0 {
+            first = (base + word.trailing_zeros() as u64) as i64;
+        }
+        last = (base + 63 - word.leading_zeros() as u64) as i64;
+        // 字内下标和 + 字基址 × 本字置位数
+        ksum += index_sum(word) + base * nw;
+    }
+
+    // 总和 = Σ(bias + k*step) = bits*bias + ksum*step；两项先各自舍入，
+    // 再用 Neumaier 补偿求和，避免大偏置下低位被吞掉。
+    let mut acc = 0.0f64;
+    let mut comp = 0.0f64;
+    neumaier(&mut acc, &mut comp, bias * bits as f64);
+    neumaier(&mut acc, &mut comp, step * ksum as f64);
+    let total = acc + comp;
+
+    Ok(Report { bits, first, last, total })
 }
